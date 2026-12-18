@@ -163,6 +163,44 @@ data class ExtraItem(val name: String, val amount: Double)
 /** The invoice table has room for this many lines. */
 const val MAX_INVOICE_LINES = 7
 
+/** Company id used for one-off clients, who aren't saved in Companies. */
+const val ONE_OFF_ID = "oneoff"
+
+/** One-off clients always get invoice number 1. */
+const val ONE_OFF_INVOICE_NO = 1
+
+/**
+ * A temporary [Company] for a one-off client, so the normal PDF/email code can be reused.
+ * The short code is the client's name without spaces/punctuation, e.g. Invoice_JaneSmith1_2026.12.19.pdf
+ */
+fun oneOffCompany(
+    name: String,
+    address1: String = "",
+    address2: String = "",
+    address3: String = "",
+    phone: String = "",
+    email: String = "",
+): Company = Company(
+    id = ONE_OFF_ID,
+    name = name.trim(),
+    code = name.filter { it.isLetterOrDigit() }.take(20),
+    address1 = address1.trim(),
+    address2 = address2.trim(),
+    address3 = address3.trim(),
+    phoneLabel = "Phone",
+    phone = phone.trim(),
+    email = email.trim(),
+    nextInvoiceNo = ONE_OFF_INVOICE_NO,
+)
+
+private val EMAIL_RE = Regex("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]+$")
+
+/** True if [s] is one or more comma-separated, plausible-looking email addresses. */
+fun looksLikeEmails(s: String): Boolean {
+    val parts = s.split(',').map { it.trim() }
+    return parts.isNotEmpty() && parts.all { EMAIL_RE.matches(it) }
+}
+
 /** Everything needed to render and send one invoice. */
 data class InvoiceData(
     val company: Company,
@@ -439,7 +477,7 @@ class AppState(private val store: Store) {
             upsertCompany(cur.copy(nextInvoiceNo = maxOf(cur.nextInvoiceNo, d.invoiceNo + 1)))
         }
         val rec = SentRecord(
-            company = d.company.code.ifBlank { d.company.name },
+            company = if (d.company.id == ONE_OFF_ID) d.company.name else d.company.code.ifBlank { d.company.name },
             invoiceNo = d.invoiceNo,
             client = d.client,
             total = d.total,

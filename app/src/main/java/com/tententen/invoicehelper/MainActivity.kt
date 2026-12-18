@@ -6,6 +6,7 @@ import android.app.DatePickerDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -58,6 +59,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -213,6 +215,15 @@ fun InvoiceScreen(
     val scope = rememberCoroutineScope()
     val company = state.selectedCompany
 
+    // One-off client mode: the client isn't in Companies and always gets invoice #1.
+    var oneOff by rememberSaveable { mutableStateOf(false) }
+    var ooName by rememberSaveable { mutableStateOf("") }
+    var ooAddress1 by rememberSaveable { mutableStateOf("") }
+    var ooAddress2 by rememberSaveable { mutableStateOf("") }
+    var ooAddress3 by rememberSaveable { mutableStateOf("") }
+    var ooPhone by rememberSaveable { mutableStateOf("") }
+    var ooEmail by rememberSaveable { mutableStateOf("") }
+
     var client by rememberSaveable { mutableStateOf("") }
     var amount by rememberSaveable { mutableStateOf("") }
     var parking by rememberSaveable { mutableStateOf("") }
@@ -225,25 +236,39 @@ fun InvoiceScreen(
     var confirming by remember { mutableStateOf<InvoiceData?>(null) }
     val date = LocalDate.ofEpochDay(dateDay)
 
+    fun clearJob() {
+        client = ""; amount = ""; parking = ""; travel = ""
+        extras.clear()
+        dateDay = LocalDate.now().toEpochDay()
+    }
+
+    fun clearOneOff() {
+        ooName = ""; ooAddress1 = ""; ooAddress2 = ""; ooAddress3 = ""; ooPhone = ""; ooEmail = ""
+    }
+
     // "Create invoice for this job" on the Jobs tab.
     LaunchedEffect(prefill) {
         val p = prefill ?: return@LaunchedEffect
+        oneOff = false
         state.companies.firstOrNull { it.code.equals(p.companyCode, true) }?.let { state.select(it.id) }
+        clearJob()
         client = p.client
         amount = p.amount
-        parking = ""
-        travel = ""
-        extras.clear()
-        dateDay = LocalDate.now().toEpochDay()
         scope.launch { snackbar.showSnackbar("Filled in from the job. Add parking if you paid any.") }
         onPrefillUsed()
     }
 
-    fun build(): InvoiceData? = state.selectedCompany?.let {
-        InvoiceData(
-            company = it,
+    fun build(): InvoiceData? {
+        val (co, no) = if (oneOff) {
+            oneOffCompany(ooName, ooAddress1, ooAddress2, ooAddress3, ooPhone, ooEmail) to ONE_OFF_INVOICE_NO
+        } else {
+            val c = state.selectedCompany ?: return null
+            c to c.nextInvoiceNo
+        }
+        return InvoiceData(
+            company = co,
             profile = state.profile,
-            invoiceNo = it.nextInvoiceNo,
+            invoiceNo = no,
             client = client.trim(),
             amount = amount.toMoney(),
             parking = parking.toMoney(),
@@ -255,19 +280,65 @@ fun InvoiceScreen(
         )
     }
 
-    fun problem(d: InvoiceData?): String? = when {
+    /** What's missing before a PDF can be made, or null if it's ready. */
+    fun pdfProblem(d: InvoiceData?): String? = when {
         d == null -> "Add a company first (Companies tab)."
-        d.client.isBlank() -> "Enter the client / event name."
+        oneOff && d.company.name.isBlank() -> "Enter the client's name."
+        d.client.isBlank() -> if (oneOff) "Enter the job / event description." else "Enter the client / event name."
         d.amount <= 0.0 -> "Enter the job amount."
         d.extras.any { it.name.isBlank() } -> "Enter a description for each extra item."
         d.extras.any { it.amount <= 0.0 } -> "Enter an amount for each extra item."
         d.lineItems().size > MAX_INVOICE_LINES -> "Too many lines: the invoice fits $MAX_INVOICE_LINES."
+        else -> null
+    }
+
+    /** What's missing before the invoice can be emailed, or null if it's ready. */
+    fun sendProblem(d: InvoiceData?): String? = pdfProblem(d) ?: when {
+        d == null -> null
+        oneOff && d.company.email.isBlank() -> "Enter the client's email to send it."
+        oneOff && !looksLikeEmails(d.company.email) -> "The client's email address doesn't look right."
         d.company.email.isBlank() -> "${d.company.name} has no invoice email. Add one in Companies."
         d.profile.googleAccount.isBlank() -> "Sign in with Google in the Me tab first."
         else -> null
     }
 
+    // "Save PDF": the user picks where the file goes. This doesn't use up the invoice number.
+    val saveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val d = build() ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            val r = runCatching {
+                withContext(Dispatchers.IO) {
+                    val f = File(ctx.cacheDir, "preview/${d.fileName()}")
+                    InvoicePdf.write(d, f)
+                    ctx.contentResolver.openOutputStream(uri, "wt")!!.use { out ->
+                        f.inputStream().use { it.copyTo(out) }
+                    }
+                }
+            }
+            r.onSuccess {
+                val res = snackbar.showSnackbar(
+                    "Saved ${d.fileName()}",
+                    actionLabel = "Open",
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+                if (res == SnackbarResult.ActionPerformed && !openPdf(ctx, uri)) {
+                    snackbar.showSnackbar("No PDF viewer app installed")
+                }
+            }.onFailure {
+                snackbar.showSnackbar(
+                    "Couldn't save PDF: ${it.message ?: it.javaClass.simpleName}",
+                    withDismissAction = true,
+                )
+            }
+        }
+    }
+
     fun send(d: InvoiceData) {
+        val isOneOff = d.company.id == ONE_OFF_ID
         scope.launch {
             sending = true
             val result = runCatching {
@@ -286,20 +357,22 @@ fun InvoiceScreen(
             result.onSuccess { (f, token) ->
                 // The email is out: record it before anything else can fail.
                 state.markSent(d)
-                client = ""; amount = ""; parking = ""; travel = ""
-                extras.clear()
-                dateDay = LocalDate.now().toEpochDay()
+                clearJob()
+                if (isOneOff) clearOneOff()
                 val saved = withContext(Dispatchers.IO) {
                     runCatching {
-                        Exporter.saveToDownloads(ctx, f, d.company.code.ifBlank { "Other" })
+                        Exporter.saveToDownloads(
+                            ctx, f, if (isOneOff) "One-off" else d.company.code.ifBlank { "Other" },
+                        )
                     }.isSuccess
                 }
                 // Keep a copy in Google Drive under Invoices/<company name>/.
+                val driveFolder = if (isOneOff) "One-off clients" else d.company.name.ifBlank { d.company.code }
                 val driveNote = if (!auth.hasDriveFileScope) {
                     " Not saved to Drive: Drive permission wasn't allowed."
                 } else {
                     withContext(Dispatchers.IO) {
-                        runCatching { DriveFiles.saveInvoice(token, d.company.name.ifBlank { d.company.code }, f) }
+                        runCatching { DriveFiles.saveInvoice(token, driveFolder, f) }
                     }.fold({ " Saved to Drive." }, { " Not saved to Drive: ${Mailer.friendlyError(it)}" })
                 }
                 sending = false
@@ -327,47 +400,99 @@ fun InvoiceScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("New invoice", style = MaterialTheme.typography.headlineSmall)
-
-        if (company == null) {
-            Text("No companies yet. Add one in the Companies tab.")
-        } else {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("New invoice", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(
+                onClick = {
+                    clearJob()
+                    clearOneOff()
+                    scope.launch { snackbar.showSnackbar("Started a new invoice") }
+                },
+                enabled = !sending,
             ) {
-                state.companies.forEach { c ->
-                    FilterChip(
-                        selected = c.id == company.id,
-                        onClick = { state.select(c.id) },
-                        label = { Text(c.code.ifBlank { c.name }) },
-                    )
-                }
+                Icon(Icons.Default.Add, null)
+                Spacer(Modifier.padding(2.dp))
+                Text("New")
             }
+        }
 
-            Card(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-            ) {
-                Column(Modifier.padding(16.dp)) {
-                    Text(company.name, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Invoice #${company.nextInvoiceNo}",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        if (company.email.isBlank()) "No invoice email set" else "To: ${company.email}",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            state.companies.forEach { c ->
+                FilterChip(
+                    selected = !oneOff && c.id == company?.id,
+                    onClick = { state.select(c.id); oneOff = false },
+                    label = { Text(c.code.ifBlank { c.name }) },
+                )
+            }
+            FilterChip(
+                selected = oneOff,
+                onClick = { oneOff = true },
+                label = { Text("One-off client") },
+                leadingIcon = { Icon(Icons.Default.Person, null) },
+            )
+        }
+
+        if (!oneOff && company == null) {
+            Text("No companies yet. Add one in the Companies tab, or tap One-off client.")
+        } else {
+            if (oneOff) {
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("One-off client", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Invoice #$ONE_OFF_INVOICE_NO",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "Not saved to Companies. Add an email to send it to them.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                Field("Client name", ooName) { ooName = it }
+                Field("Address line 1 (optional)", ooAddress1) { ooAddress1 = it }
+                Field("Address line 2 (suburb)", ooAddress2) { ooAddress2 = it }
+                Field("Address line 3 (state & postcode)", ooAddress3, caps = KeyboardCapitalization.Characters) {
+                    ooAddress3 = it
+                }
+                Field("Phone (optional)", ooPhone, type = KeyboardType.Phone) { ooPhone = it }
+                Field(
+                    "Client email (optional)", ooEmail,
+                    type = KeyboardType.Email, caps = KeyboardCapitalization.None,
+                    error = if (ooEmail.isNotBlank() && !looksLikeEmails(ooEmail)) "Check the email address" else null,
+                ) { ooEmail = it.trim() }
+            } else if (company != null) {
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(company.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Invoice #${company.nextInvoiceNo}",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            if (company.email.isBlank()) "No invoice email set" else "To: ${company.email}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
             }
 
             OutlinedTextField(
                 value = client,
                 onValueChange = { client = it },
-                label = { Text("Client / event name") },
-                placeholder = { Text("e.g. Brandon & Cherry Wedding") },
+                label = { Text(if (oneOff) "Job / event description" else "Client / event name") },
+                placeholder = { Text(if (oneOff) "e.g. 30th Birthday Party" else "e.g. Brandon & Cherry Wedding") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
                 modifier = Modifier.fillMaxWidth(),
@@ -453,57 +578,82 @@ fun InvoiceScreen(
                     enabled = !sending,
                     modifier = Modifier.weight(1f),
                 ) { Text("Preview") }
-                Button(
+                OutlinedButton(
                     onClick = {
-                        val err0 = problem(build())
-                        if (err0 != null) {
-                            scope.launch { snackbar.showSnackbar(err0) }
-                            return@Button
+                        val d = build()
+                        val err = pdfProblem(d)
+                        if (err != null || d == null) {
+                            scope.launch { snackbar.showSnackbar(err ?: "Nothing to save") }
+                            return@OutlinedButton
                         }
-                        scope.launch {
-                            // Get the latest invoice numbers from other devices before confirming.
-                            checking = true
-                            val syncErr = sync.sync(interactive = true)
-                            checking = false
-                            if (syncErr != null) {
-                                launch {
-                                    snackbar.showSnackbar(
-                                        "Couldn't sync: $syncErr Using this device's invoice number.",
-                                        withDismissAction = true,
-                                    )
-                                }
-                            }
-                            val d = build()
-                            val err = problem(d)
-                            if (err != null) snackbar.showSnackbar(err) else confirming = d
-                        }
+                        saveLauncher.launch(d.fileName())
                     },
-                    enabled = !sending && !checking,
+                    enabled = !sending,
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        when {
-                            sending -> "Sending…"
-                            checking -> "Checking…"
-                            else -> "Send"
+                ) { Text("Save PDF") }
+            }
+            Button(
+                onClick = {
+                    val err0 = sendProblem(build())
+                    if (err0 != null) {
+                        scope.launch { snackbar.showSnackbar(err0) }
+                        return@Button
+                    }
+                    if (oneOff) {
+                        // No invoice counter to refresh for one-off clients.
+                        confirming = build()
+                        return@Button
+                    }
+                    scope.launch {
+                        // Get the latest invoice numbers from other devices before confirming.
+                        checking = true
+                        val syncErr = sync.sync(interactive = true)
+                        checking = false
+                        if (syncErr != null) {
+                            launch {
+                                snackbar.showSnackbar(
+                                    "Couldn't sync: $syncErr Using this device's invoice number.",
+                                    withDismissAction = true,
+                                )
+                            }
                         }
-                    )
-                }
+                        val d = build()
+                        val err = sendProblem(d)
+                        if (err != null) snackbar.showSnackbar(err) else confirming = d
+                    }
+                },
+                enabled = !sending && !checking,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.Email, null)
+                Spacer(Modifier.padding(4.dp))
+                Text(
+                    when {
+                        sending -> "Sending…"
+                        checking -> "Checking…"
+                        oneOff -> "Email to client"
+                        else -> "Send"
+                    }
+                )
             }
             if (sending) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
 
-        // Only the selected company's invoices.
-        val recent = company?.let { c -> state.history.filter { it.isFor(c) } }.orEmpty()
-        if (company != null) {
+        // Only the selected company's (or one-off clients') invoices.
+        val recent = when {
+            oneOff -> state.history.filter { it.companyId == ONE_OFF_ID }
+            company != null -> state.history.filter { it.companyId != ONE_OFF_ID && it.isFor(company) }
+            else -> emptyList()
+        }
+        if (oneOff || company != null) {
             HorizontalDivider(Modifier.padding(top = 8.dp))
             Text(
-                "Recently sent to ${company.code.ifBlank { company.name }}",
+                if (oneOff) "Recent one-off invoices" else "Recently sent to ${company!!.code.ifBlank { company.name }}",
                 style = MaterialTheme.typography.titleMedium,
             )
             if (recent.isEmpty()) {
                 Text(
-                    "No invoices sent to ${company.name} yet.",
+                    if (oneOff) "No one-off invoices sent yet." else "No invoices sent to ${company!!.name} yet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -524,7 +674,12 @@ fun InvoiceScreen(
     confirming?.let { d ->
         AlertDialog(
             onDismissRequest = { confirming = null },
-            title = { Text("Send invoice #${d.invoiceNo}?") },
+            title = {
+                Text(
+                    if (d.company.id == ONE_OFF_ID) "Email invoice #${d.invoiceNo} to ${d.company.name}?"
+                    else "Send invoice #${d.invoiceNo}?"
+                )
+            },
             text = {
                 Text(
                     "To: ${d.company.email}\n" +
@@ -571,8 +726,10 @@ fun MoneyField(label: String, value: String, modifier: Modifier, onChange: (Stri
     )
 }
 
-fun openPdf(ctx: Context, file: File): Boolean {
-    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+fun openPdf(ctx: Context, file: File): Boolean =
+    openPdf(ctx, FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file))
+
+fun openPdf(ctx: Context, uri: Uri): Boolean {
     val intent = Intent(Intent.ACTION_VIEW)
         .setDataAndType(uri, "application/pdf")
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

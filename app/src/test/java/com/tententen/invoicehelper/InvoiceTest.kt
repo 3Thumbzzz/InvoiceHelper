@@ -112,6 +112,40 @@ class InvoiceTest {
         assertEquals(3, state.companies.size)
     }
 
+    private fun oneOff() = InvoiceData(
+        oneOffCompany("Jane Smith", "1 Example St", "Sampleton", "VIC 3000", "0400 000 000", "jane@example.com"),
+        Defaults.profile, ONE_OFF_INVOICE_NO, "Jane's 30th Birthday", 650.0, 0.0, 0.0, LocalDate.of(2026, 12, 19),
+    )
+
+    @Test
+    fun oneOffInvoice() {
+        val d = oneOff()
+        assertEquals("Invoice_JaneSmith1_2026.12.19.pdf", d.fileName())
+        assertEquals(ONE_OFF_ID, d.company.id)
+        render(d, "oneoff.png")
+    }
+
+    @Test
+    fun oneOffSentDoesNotTouchCompanies() {
+        val state = AppState(Store(RuntimeEnvironment.getApplication()))
+        val before = state.companies
+        state.markSent(oneOff())
+        assertEquals(before, state.companies)
+        val rec = state.history.first()
+        assertEquals(ONE_OFF_ID, rec.companyId)
+        assertEquals(1, rec.invoiceNo)
+        assertEquals("jane@example.com", rec.to)
+    }
+
+    @Test
+    fun emailCheck() {
+        assertTrue(looksLikeEmails("a@b.co"))
+        assertTrue(looksLikeEmails("a@b.co, c.d@e.com.au"))
+        assertTrue(!looksLikeEmails(""))
+        assertTrue(!looksLikeEmails("jane"))
+        assertTrue(!looksLikeEmails("a@b.co,"))
+    }
+
     @Test
     fun extrasInLinesAndTotal() {
         val d = mec().copy(travel = 45.0, extras = listOf(ExtraItem("Extra hour", 100.0)))
